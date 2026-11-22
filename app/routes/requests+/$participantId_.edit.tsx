@@ -18,10 +18,7 @@ import { HoneypotInputs } from 'remix-utils/honeypot/react'
 import { z } from 'zod'
 import { DatePickerField } from '~/components/conform/DatePickerField'
 import { CameraFileInputField } from '~/components/conform/CameraFileInputField'
-import {
-	cropFileToPassportPhoto,
-	GREEN_CAST_MESSAGE,
-} from '~/utils/passport-photo'
+import { PHOTO_MAX_UPLOAD_MB } from '~/utils/passport-photo'
 import { FileInputField } from '~/components/conform/FileInputField'
 import { InputField } from '~/components/conform/InputField'
 import { SelectField } from '~/components/conform/SelectField'
@@ -43,10 +40,7 @@ import { Label } from '~/components/ui/label'
 import { requireUserWithRoles } from '~/utils/auth.server'
 import { validateCSRF } from '~/utils/csrf.server'
 import { prisma } from '~/utils/db.server'
-import {
-	validateDocumentFile,
-	validatePhotoFile,
-} from '~/utils/file-validation.server'
+import { prepareUploadedDocument } from '~/utils/document-upload.server'
 import { checkHoneypot } from '~/utils/honeypot.server'
 import {
 	getDomainUrl,
@@ -64,10 +58,8 @@ import { sendParticipantEmail } from '~/utils/participant-email.server'
 import { processParticipant } from '~/utils/workflow.server'
 import { FormCard } from '~/components/form-card'
 
-// Default max upload size - actual limit fetched from settings in loader
-// This is used for client-side validation; server validates against actual setting
-const DEFAULT_MAX_UPLOAD_SIZE_MB = 3
-const MAX_UPLOAD_SIZE = 1024 * 1024 * DEFAULT_MAX_UPLOAD_SIZE_MB
+// Photos have their own, larger limit: PHOTO_MAX_UPLOAD_MB
+const DOCUMENT_MAX_UPLOAD_MB = 3
 
 const DOCUMENT_TYPES = ['PASSPORT', 'PHOTO', 'LETTER'] as const
 const REQUIRED_DOCUMENT_TYPES = ['PASSPORT', 'PHOTO']
@@ -89,12 +81,7 @@ function documentTypeLabel(documentType: string) {
 const AttachmentFieldSetSchema = z
 	.object({
 		id: z.string().optional(),
-		file: z
-			.instanceof(File)
-			.optional()
-			.refine(file => !file || file.size <= MAX_UPLOAD_SIZE, {
-				message: `File size must be less than ${DEFAULT_MAX_UPLOAD_SIZE_MB}MB`,
-			}),
+		file: z.instanceof(File).optional(),
 		altText: z.string().optional(),
 		documentType: z.enum(DOCUMENT_TYPES),
 	})
@@ -102,6 +89,15 @@ const AttachmentFieldSetSchema = z
 		if (!data.file) return
 
 		const isPhoto = data.documentType === 'PHOTO'
+		const maxMB = isPhoto ? PHOTO_MAX_UPLOAD_MB : DOCUMENT_MAX_UPLOAD_MB
+		if (data.file.size > maxMB * 1024 * 1024) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				message: `File size must be less than ${maxMB}MB`,
+				path: ['file'],
+			})
+		}
+
 		const allowedTypes = isPhoto
 			? ['image/png', 'image/jpeg']
 			: ['image/png', 'image/jpeg', 'application/pdf']
@@ -489,7 +485,19 @@ export async function action({ request, params }: ActionFunctionArgs) {
 					return
 				}
 			}
-		}).transform(async ({ documents = [], ...data }) => {
+		}).transform(async ({ documents = [], ...data }, ctx) => {
+			// Problems with a file go on that file's field, like other errors.
+			const rejectDocument = (
+				document: (typeof documents)[number],
+				message: string,
+			) => {
+				ctx.addIssue({
+					code: z.ZodIssueCode.custom,
+					path: ['documents', documents.indexOf(document), 'file'],
+					message,
+				})
+			}
+
 			// Get existing documents to retrieve their fileNames
 			const existingDocs = await prisma.participantDocument.findMany({
 				where: {
@@ -514,16 +522,13 @@ export async function action({ request, params }: ActionFunctionArgs) {
 			const updatedDocuments = await Promise.all(
 				documents.filter(attachmentHasId).map(async i => {
 					if (attachmentHasFile(i)) {
-						const blob = Buffer.from(await i.file.arrayBuffer())
-
-						// Server-side file type validation
-						const isPhoto = i.documentType === 'PHOTO'
-						const validation = isPhoto
-							? await validatePhotoFile(blob, i.file.type)
-							: await validateDocumentFile(blob, i.file.type)
-
-						if (!validation.valid) {
-							throw new Error(validation.error || 'Invalid file type')
+						const prepared = await prepareUploadedDocument(
+							i.file,
+							i.documentType,
+						)
+						if (!prepared.ok) {
+							rejectDocument(i, prepared.message)
+							return z.NEVER
 						}
 
 						// Use existing fileName to overwrite the file in Azure
@@ -531,10 +536,10 @@ export async function action({ request, params }: ActionFunctionArgs) {
 						return {
 							id: i.id,
 							altText: i.altText,
-							contentType: i.file.type,
-							blob,
+							contentType: prepared.contentType,
+							blob: prepared.blob,
 							fileName: existingFileName ?? i.id!, // Use existing fileName or document ID as fallback
-							extension: i.file.name.split('.').pop() ?? '',
+							extension: prepared.extension,
 						}
 					} else {
 						return { id: i.id }
@@ -548,26 +553,22 @@ export async function action({ request, params }: ActionFunctionArgs) {
 					.filter(attachmentHasFile)
 					.filter(image => !image.id)
 					.map(async image => {
-						const blob = Buffer.from(await image.file.arrayBuffer())
-
-						// Server-side file type validation
-						const isPhoto = image.documentType === 'PHOTO'
-						const validation = isPhoto
-							? await validatePhotoFile(blob, image.file.type)
-							: await validateDocumentFile(blob, image.file.type)
-
-						if (!validation.valid) {
-							throw new Error(validation.error || 'Invalid file type')
+						const prepared = await prepareUploadedDocument(
+							image.file,
+							image.documentType,
+						)
+						if (!prepared.ok) {
+							rejectDocument(image, prepared.message)
+							return z.NEVER
 						}
 
-						const extension = image.file.name.split('.').pop() ?? ''
 						return {
 							altText: `${image.file.name}`,
-							contentType: image.file.type,
+							contentType: prepared.contentType,
 							documentType: image.documentType,
-							blob,
+							blob: prepared.blob,
 							fileName: cuid(),
-							extension,
+							extension: prepared.extension,
 						}
 					}),
 			)
@@ -762,111 +763,38 @@ function DocumentUploadField({
 	// Get tooltip hint based on document type
 	const getDocumentHint = () => {
 		if (isPhoto) {
-			return 'JPG or PNG format • Max size: 2MB • Auto-cropped to 35×45mm'
+			return `JPG or PNG format • Max size: ${PHOTO_MAX_UPLOAD_MB}MB • Cropped to 35×45mm`
 		} else if (documentType === 'PASSPORT') {
-			return 'JPG, PNG, or PDF format • Max size: 2MB • Ensure all details are visible'
+			return `JPG, PNG, or PDF format • Max size: ${DOCUMENT_MAX_UPLOAD_MB}MB • Ensure all details are visible`
 		} else {
-			return 'JPG, PNG, or PDF format • Max size: 2MB • Include stamps and signatures'
+			return `JPG, PNG, or PDF format • Max size: ${DOCUMENT_MAX_UPLOAD_MB}MB • Include stamps and signatures`
 		}
 	}
 
-	// Set up file change listener for preview and auto-crop
+	// Preview the chosen photo. The original file is uploaded and the server
+	// crops it; the preview's object-fit: cover shows the same centre crop.
 	useEffect(() => {
 		if (!isPhoto) return
+		const container = fileInputRef.current
+		if (!container) return
 
-		let input: HTMLInputElement | null = null
-		let isProcessing = false
-		let cleanup: (() => void) | null = null
-
-		const findAndSetupInput = () => {
-			input = fileInputRef.current?.querySelector('input[type="file"]') as HTMLInputElement
-			if (!input) return
-
-			const handleChange = async (e: Event) => {
-				// Prevent infinite loop if we're already processing
-				if (isProcessing) return
-
-				const target = e.target as HTMLInputElement
-				const file = target.files?.[0]
-
-				if (!file || !file.type.startsWith('image/')) {
-					setPreviewFile(null)
-					setPreviewUrl(null)
-					return
-				}
-
-				isProcessing = true
-				try {
-					// Automatically crop to 35x45mm
-					const croppedFile = await cropFileToPassportPhoto(file)
-
-					// Replace the file in the input
-					if (!input) {
-						throw new Error('Input element not found')
-					}
-					const dataTransfer = new DataTransfer()
-					dataTransfer.items.add(croppedFile)
-					input.files = dataTransfer.files
-
-					// Set preview from cropped file
-					setPreviewFile(croppedFile)
-					const reader = new FileReader()
-					reader.onloadend = () => {
-						const result = reader.result as string
-						setPreviewUrl(result)
-						isProcessing = false
-					}
-					reader.onerror = () => {
-						isProcessing = false
-					}
-					reader.readAsDataURL(croppedFile)
-
-					// Trigger change event for Conform AFTER setting preview
-					const currentInputForEvent = input
-					if (currentInputForEvent) {
-						setTimeout(() => {
-							const changeEvent = new Event('change', { bubbles: true })
-							currentInputForEvent.dispatchEvent(changeEvent)
-						}, 100)
-					}
-				} catch (error) {
-					alert(
-						error instanceof Error && error.message === GREEN_CAST_MESSAGE
-							? GREEN_CAST_MESSAGE
-							: `Failed to process image: ${error instanceof Error ? error.message : 'Unknown error'}. Please try again.`,
-					)
-					// Reset input on error
-					const currentInput = fileInputRef.current?.querySelector('input[type="file"]') as HTMLInputElement
-					if (currentInput) {
-						currentInput.value = ''
-					}
-					setPreviewFile(null)
-					setPreviewUrl(null)
-					isProcessing = false
-				}
-			}
-
-			input.addEventListener('change', handleChange)
-			cleanup = () => {
-				input?.removeEventListener('change', handleChange)
-			}
+		let objectUrl: string | null = null
+		const handleChange = (e: Event) => {
+			const input = e.target
+			if (!(input instanceof HTMLInputElement) || input.type !== 'file') return
+			const file = input.files?.[0]
+			if (objectUrl) URL.revokeObjectURL(objectUrl)
+			objectUrl =
+				file && file.type.startsWith('image/') ? URL.createObjectURL(file) : null
+			setPreviewFile(objectUrl ? (file ?? null) : null)
+			setPreviewUrl(objectUrl)
 		}
 
-		// Try to find input immediately
-		findAndSetupInput()
-
-		// If not found, try again after a short delay
-		if (!input) {
-			const timeout = setTimeout(() => {
-				findAndSetupInput()
-			}, 100)
-			return () => {
-				clearTimeout(timeout)
-				cleanup?.()
-			}
+		container.addEventListener('change', handleChange)
+		return () => {
+			container.removeEventListener('change', handleChange)
+			if (objectUrl) URL.revokeObjectURL(objectUrl)
 		}
-
-		return cleanup || undefined
 	}, [isPhoto])
 
 	return (
@@ -1006,10 +934,15 @@ function DocumentUploadField({
 									src={previewUrl}
 									alt="Preview"
 									className="border rounded-lg shadow-lg"
-									style={{ width: '413px', height: '531px', objectFit: 'contain' }}
+									style={{
+										width: '100%',
+										maxWidth: '413px',
+										aspectRatio: '413 / 531',
+										objectFit: 'cover',
+									}}
 								/>
 								<p className="text-sm text-muted-foreground">
-									Dimensions: 35×45mm (413×531px at 300 DPI)
+									Your photo will be cropped like this to 35×45mm
 								</p>
 							</div>
 						</div>
