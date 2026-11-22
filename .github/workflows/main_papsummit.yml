@@ -24,10 +24,17 @@ jobs:
           node-version: '20.x'
 
       - name: npm install, build, and test
+        env:
+          # onnxruntime-node would otherwise download its CUDA libraries, which
+          # the CPU-only face check doesn't use.
+          ONNXRUNTIME_NODE_INSTALL: skip
         run: |
           npm install
           npm run build --if-present
           npm run test --if-present
+
+      - name: Keep only the Linux x64 onnxruntime binaries
+        run: find node_modules/onnxruntime-node/bin/napi-v6 -mindepth 2 -maxdepth 2 ! -path '*/linux/x64' -exec rm -rf {} +
 
       - name: Zip artifact for deployment
         run: zip release.zip ./* -r

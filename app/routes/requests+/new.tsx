@@ -1271,7 +1271,7 @@ function DocumentUploadField({
 	// Get tooltip hint based on document type
 	const getDocumentHint = () => {
 		if (isPhoto) {
-			return `JPG or PNG format • Max size: ${PHOTO_MAX_UPLOAD_MB}MB • Cropped to 35×45mm`
+			return `JPG or PNG • Max size: ${PHOTO_MAX_UPLOAD_MB}MB • Just you, facing the camera, face uncovered`
 		} else if (documentType === 'PASSPORT') {
 			return `JPG, PNG, or PDF format • Max size: ${DOCUMENT_MAX_UPLOAD_MB}MB • Ensure all details are visible`
 		} else {
@@ -1355,7 +1355,7 @@ function DocumentUploadField({
 										}}
 									/>
 									<p className="text-sm text-muted-foreground">
-										Your photo will be cropped like this to 35×45mm
+										Preview. Your photo will be cropped to 35×45mm around your face.
 									</p>
 								</div>
 							)}

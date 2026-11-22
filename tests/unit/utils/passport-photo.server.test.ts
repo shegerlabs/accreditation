@@ -1,18 +1,20 @@
 // @vitest-environment node
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
 import sharp from 'sharp'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { detectFaces } from '~/utils/face-detection.server'
 import { PHOTO_PROBLEM_MESSAGES } from '~/utils/passport-photo'
-import { normalizePassportPhoto } from '~/utils/passport-photo.server'
+import {
+	normalizePassportPhoto,
+	PHOTO_MESSAGES,
+} from '~/utils/passport-photo.server'
 
-/** A head-and-shoulders shape: skin-toned face and dark clothing. */
-function portraitSvg(width: number, height: number, background: string) {
-	return Buffer.from(`
-		<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">
-			${background === 'none' ? '' : `<rect width="100%" height="100%" fill="${background}"/>`}
-			<ellipse cx="${width / 2}" cy="${height * 0.4}" rx="${width * 0.2}" ry="${height * 0.2}" fill="#b07850"/>
-			<rect x="${width * 0.2}" y="${height * 0.65}" width="${width * 0.6}" height="${height * 0.35}" fill="#202a40"/>
-		</svg>`)
-}
+const fixture = (name: string) =>
+	readFileSync(path.join(process.cwd(), 'tests/fixtures/photos', name))
+
+const portraits = ['portrait-1.jpg', 'portrait-2.jpg']
+const portrait = fixture('portrait-1.jpg')
 
 async function pixel(jpeg: Buffer, x: number, y: number) {
 	const { data, info } = await sharp(jpeg)
@@ -28,73 +30,162 @@ async function normalized(input: Buffer) {
 	return result.jpeg
 }
 
+async function facesIn(jpeg: Buffer) {
+	const { data, info } = await sharp(jpeg)
+		.removeAlpha()
+		.raw()
+		.toBuffer({ resolveWithObject: true })
+	return detectFaces({
+		data,
+		width: info.width,
+		height: info.height,
+		channels: 3,
+	})
+}
+
+async function refusal(input: Buffer) {
+	const result = await normalizePassportPhoto(input)
+	return result.ok ? 'accepted' : result.message
+}
+
 describe('normalizePassportPhoto', () => {
-	it('crops a normal photo to a 413x531 JPEG', async () => {
-		const input = await sharp(portraitSvg(1200, 1600, '#e8e8ec'))
-			.jpeg()
-			.toBuffer()
-		const jpeg = await normalized(input)
+	it.each(portraits)('crops %s to a 413x531 JPEG around the face', async name => {
+		const jpeg = await normalized(fixture(name))
 
 		const meta = await sharp(jpeg).metadata()
 		expect(meta.format).toBe('jpeg')
-		expect(meta.width).toBe(413)
-		expect(meta.height).toBe(531)
+		expect([meta.width, meta.height]).toEqual([413, 531])
+
+		const [face] = await facesIn(jpeg)
+		const eyeX = (face!.rightEye.x + face!.leftEye.x) / 2
+		const eyeY = (face!.rightEye.y + face!.leftEye.y) / 2
+		expect(Math.abs(eyeX - 413 / 2)).toBeLessThan(25)
+		expect(eyeY / 531).toBeGreaterThan(0.3)
+		expect(eyeY / 531).toBeLessThan(0.5)
+	})
+
+	it('finds the face when it is off to one side of a wide photo', async () => {
+		const input = await sharp(portrait)
+			.extend({ right: 1400, background: '#d0d0d0' })
+			.jpeg()
+			.toBuffer()
+		const [face] = await facesIn(await normalized(input))
+		expect(Math.abs(face!.x + face!.width / 2 - 413 / 2)).toBeLessThan(40)
 	})
 
 	it('puts a cut-out PNG on white instead of black', async () => {
-		const input = await sharp(portraitSvg(1200, 1600, 'none')).png().toBuffer()
+		// Background removed: only an oval around the head and shoulders is left.
+		const [face] = await facesIn(portrait)
+		const meta = await sharp(portrait).metadata()
+		const oval = Buffer.from(
+			`<svg xmlns="http://www.w3.org/2000/svg" width="${meta.width}" height="${meta.height}">
+				<ellipse cx="${face!.x + face!.width / 2}" cy="${face!.y + face!.height / 2}"
+					rx="${face!.width * 0.75}" ry="${face!.height * 0.75}"/>
+			</svg>`,
+		)
+		const input = await sharp(portrait)
+			.ensureAlpha()
+			.composite([{ input: oval, blend: 'dest-in' }])
+			.png()
+			.toBuffer()
 		expect((await sharp(input).metadata()).hasAlpha).toBe(true)
 
-		const jpeg = await normalized(input)
-		const [r, g, b] = await pixel(jpeg, 5, 5)
+		const [r, g, b] = await pixel(await normalized(input), 5, 5)
 		expect(Math.min(r, g, b)).toBeGreaterThan(245)
 	})
 
 	it('turns a sideways phone photo upright from its EXIF orientation', async () => {
-		// Stored landscape, red on top and blue below, flagged "rotate 90° clockwise".
-		const input = await sharp({
-			create: { width: 1600, height: 1200, channels: 3, background: '#0000ff' },
-		})
-			.composite([
-				{
-					input: { create: { width: 1600, height: 600, channels: 3, background: '#ff0000' } },
-					top: 0,
-					left: 0,
-				},
-			])
-			.jpeg()
+		// Stored turned a quarter left, flagged "rotate 90° clockwise to view".
+		const sideways = await sharp(portrait).rotate(-90).jpeg().toBuffer()
+		const flagged = await sharp(sideways)
 			.withMetadata({ orientation: 6 })
+			.jpeg()
 			.toBuffer()
 
-		const jpeg = await normalized(input)
-		const meta = await sharp(jpeg).metadata()
-		expect([meta.width, meta.height]).toEqual([413, 531])
-		// After the turn, the top of the stored image is on the right.
-		const [rightR, , rightB] = await pixel(jpeg, 400, 265)
-		const [leftR, , leftB] = await pixel(jpeg, 10, 265)
-		expect(rightR).toBeGreaterThan(200)
-		expect(rightB).toBeLessThan(60)
-		expect(leftB).toBeGreaterThan(200)
-		expect(leftR).toBeLessThan(60)
+		expect(await refusal(sideways)).toBe(PHOTO_MESSAGES.noFace)
+		expect(await refusal(flagged)).toBe('accepted')
 	})
 
 	it('handles a full-resolution phone photo', async () => {
-		const input = await sharp(portraitSvg(4284, 5712, '#dcdce0'))
+		const input = await sharp(portrait)
+			.resize(3024, 3780)
 			.jpeg({ quality: 95 })
 			.toBuffer()
-		const jpeg = await normalized(input)
-		expect((await sharp(jpeg).metadata()).width).toBe(413)
+		expect((await sharp(await normalized(input)).metadata()).width).toBe(413)
 	})
 
 	it('removes metadata such as GPS position', async () => {
-		const input = await sharp(portraitSvg(1200, 1600, '#e8e8ec'))
-			.jpeg()
+		const input = await sharp(portrait)
 			.withExif({ IFD3: { GPSLatitudeRef: 'N', GPSLatitude: '9/1 1/1 0/1' } })
+			.jpeg()
 			.toBuffer()
 		expect((await sharp(input).metadata()).exif).toBeDefined()
 
 		const jpeg = await normalized(input)
 		expect((await sharp(jpeg).metadata()).exif).toBeUndefined()
+	})
+
+	it('refuses a photo with no face in it', async () => {
+		const input = await sharp({
+			create: { width: 1200, height: 1600, channels: 3, background: '#e8e8ec' },
+		})
+			.composite([
+				{
+					input: Buffer.from(
+						'<svg xmlns="http://www.w3.org/2000/svg" width="600" height="600"><ellipse cx="300" cy="300" rx="240" ry="300" fill="#b07850"/></svg>',
+					),
+					top: 300,
+					left: 300,
+				},
+			])
+			.jpeg()
+			.toBuffer()
+		expect(await refusal(input)).toBe(PHOTO_MESSAGES.noFace)
+	})
+
+	it('refuses a face covered from below the eyes', async () => {
+		const [face] = await facesIn(portrait)
+		const paper = await sharp({
+			create: {
+				width: Math.round(face!.width * 1.4),
+				height: Math.round(face!.height),
+				channels: 3,
+				background: '#f4f4f0',
+			},
+		})
+			.png()
+			.toBuffer()
+		const input = await sharp(portrait)
+			.composite([
+				{
+					input: paper,
+					left: Math.round(face!.x - face!.width * 0.2),
+					top: Math.round(face!.y + face!.height * 0.3),
+				},
+			])
+			.jpeg()
+			.toBuffer()
+		expect(await refusal(input)).toBe(PHOTO_MESSAGES.noFace)
+	})
+
+	it('refuses a photo of more than one person', async () => {
+		expect(await refusal(fixture('group.jpg'))).toBe(PHOTO_MESSAGES.manyFaces)
+	})
+
+	it('refuses a photo with the top of the head cut off', async () => {
+		const [face] = await facesIn(portrait)
+		const meta = await sharp(portrait).metadata()
+		const top = Math.round(face!.y + face!.height * 0.05)
+		const input = await sharp(portrait)
+			.extract({ left: 0, top, width: meta.width!, height: meta.height! - top })
+			.jpeg()
+			.toBuffer()
+		expect(await refusal(input)).toBe(PHOTO_MESSAGES.cutOff)
+	})
+
+	it('refuses a face too small to print', async () => {
+		const input = await sharp(portrait).resize(240).jpeg().toBuffer()
+		expect(await refusal(input)).toBe(PHOTO_MESSAGES.tooSmall)
 	})
 
 	it('refuses a black photo', async () => {
@@ -103,10 +194,7 @@ describe('normalizePassportPhoto', () => {
 		})
 			.jpeg()
 			.toBuffer()
-		expect(await normalizePassportPhoto(input)).toEqual({
-			ok: false,
-			message: PHOTO_PROBLEM_MESSAGES.blank,
-		})
+		expect(await refusal(input)).toBe(PHOTO_PROBLEM_MESSAGES.blank)
 	})
 
 	it('refuses a blank white photo', async () => {
@@ -115,37 +203,52 @@ describe('normalizePassportPhoto', () => {
 		})
 			.png()
 			.toBuffer()
-		expect(await normalizePassportPhoto(input)).toEqual({
-			ok: false,
-			message: PHOTO_PROBLEM_MESSAGES.blank,
-		})
+		expect(await refusal(input)).toBe(PHOTO_PROBLEM_MESSAGES.blank)
 	})
 
 	it('refuses a photo that lost its colour planes', async () => {
-		const input = await sharp(portraitSvg(1200, 1600, '#e8e8ec'))
+		// Decoding YUV with the colour planes zeroed instead of neutral: red and
+		// blue go to nothing and green rises by about 135.
+		const input = await sharp(portrait)
 			.recomb([
-				[0, 0, 0],
 				[0.299, 0.587, 0.114],
-				[0, 0, 0],
+				[0.299, 0.587, 0.114],
+				[0.299, 0.587, 0.114],
 			])
+			.linear([1, 1, 1], [-179, 135, -227])
 			.jpeg()
 			.toBuffer()
-		expect(await normalizePassportPhoto(input)).toEqual({
-			ok: false,
-			message: PHOTO_PROBLEM_MESSAGES.green,
-		})
+		expect(await refusal(input)).toBe(PHOTO_PROBLEM_MESSAGES.green)
 	})
 
 	it('refuses a file that is not an image', async () => {
-		const result = await normalizePassportPhoto(Buffer.from('not an image'))
-		expect(result.ok).toBe(false)
+		expect(await refusal(Buffer.from('not an image'))).toBe(
+			PHOTO_MESSAGES.unreadable,
+		)
 	})
 
 	it('refuses a truncated JPEG', async () => {
-		const full = await sharp(portraitSvg(1200, 1600, '#e8e8ec'))
-			.jpeg()
-			.toBuffer()
-		const result = await normalizePassportPhoto(full.subarray(0, full.length / 3))
-		expect(result.ok).toBe(false)
+		expect(await refusal(portrait.subarray(0, portrait.length / 3))).toBe(
+			PHOTO_MESSAGES.unreadable,
+		)
+	})
+
+	it('falls back to a centre crop when face detection is unavailable', async () => {
+		vi.resetModules()
+		vi.doMock('~/utils/face-detection.server', () => ({
+			detectFaces: () => Promise.reject(new Error('model missing')),
+		}))
+		const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+		try {
+			const { normalizePassportPhoto: withoutModel } = await import(
+				'~/utils/passport-photo.server'
+			)
+			const result = await withoutModel(portrait)
+			expect(result.ok).toBe(true)
+			expect(error).toHaveBeenCalled()
+		} finally {
+			vi.doUnmock('~/utils/face-detection.server')
+			error.mockRestore()
+		}
 	})
 })
