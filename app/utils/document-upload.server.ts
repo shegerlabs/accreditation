@@ -1,9 +1,22 @@
-import { validateDocumentFile, validatePhotoFile } from './file-validation.server'
-import { normalizePassportPhoto } from './passport-photo.server'
+import {
+	validateDocumentFile,
+	validatePhotoFile,
+} from './file-validation.server'
+import {
+	normalizePassportPhoto,
+	type PhotoWarning,
+} from './passport-photo.server'
 
-export type PreparedDocument =
-	| { ok: true; blob: Buffer; contentType: string; extension: string }
-	| { ok: false; message: string }
+type PreparedFile = {
+	ok: true
+	blob: Buffer
+	contentType: string
+	extension: string
+	/** Soft photo problems, shown to the registrant but not refused. */
+	warnings: PhotoWarning[]
+}
+
+export type PreparedDocument = PreparedFile | { ok: false; message: string }
 
 /**
  * Checks an uploaded document's real type and, for photos, replaces it with
@@ -25,6 +38,7 @@ export async function prepareUploadedDocument(
 			blob,
 			contentType: file.type,
 			extension: file.name.split('.').pop() ?? '',
+			warnings: [],
 		}
 	}
 
@@ -39,5 +53,6 @@ export async function prepareUploadedDocument(
 		blob: photo.jpeg,
 		contentType: 'image/jpeg',
 		extension: 'jpg',
+		warnings: photo.warnings,
 	}
 }

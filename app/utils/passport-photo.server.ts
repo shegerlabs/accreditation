@@ -39,8 +39,31 @@ const EYE_LINE = 0.42
 // Below this many source pixels across, the crop gets blown up and blurry.
 const MIN_CROP_WIDTH = 250
 
+// Soft problems: the photo is accepted, but the registrant is told it may be
+// rejected. Thresholds come from sharp, blurred, darkened and brightened
+// versions of real portraits (tests/fixtures/photos).
+export const PHOTO_WARNINGS = {
+	blurry:
+		'This photo looks blurry. Hold the camera still, make sure it is focused, and use good light.',
+	dark: 'Your face looks too dark. Face a window or a light and try again.',
+	bright:
+		'Your face looks washed out by too much light. Move away from direct light or turn off the flash.',
+}
+
+export type PhotoWarning = keyof typeof PHOTO_WARNINGS
+
+// Sharpness of the printed face: variance of the Laplacian after contrast is
+// stretched. Sharp portraits score above 200, a slight blur drops below 40.
+const MIN_SHARPNESS = 60
+// Brightness of the brightest tenth of the face, 0-255. A well lit face is
+// around 190-205; underexposed by about two thirds it falls to 70. Kept low
+// so dark skin in ordinary light isn't flagged.
+const MIN_FACE_HIGHLIGHT = 70
+// Share of the face that is pure white. Normal photos have none.
+const MAX_BLOWN_OUT = 0.3
+
 export type NormalizedPhoto =
-	| { ok: true; jpeg: Buffer }
+	| { ok: true; jpeg: Buffer; warnings: PhotoWarning[] }
 	| { ok: false; message: string }
 
 type Crop = { left: number; top: number; width: number; height: number }
@@ -89,8 +112,9 @@ export async function normalizePassportPhoto(
 	)
 	if (problem) return { ok: false, message: PHOTO_PROBLEM_MESSAGES[problem] }
 
-	const crop = await findCrop(image)
-	if (typeof crop === 'string') return { ok: false, message: crop }
+	const found = await findCrop(image)
+	if (typeof found === 'string') return { ok: false, message: found }
+	const { crop, face } = found
 
 	const jpeg = await sharp(image.data, { raw: image })
 		.extract(crop)
@@ -98,11 +122,86 @@ export async function normalizePassportPhoto(
 		.jpeg({ quality: 90 })
 		.toBuffer()
 
-	return { ok: true, jpeg }
+	const warnings = face ? await findWarnings(jpeg, faceInCrop(face, crop)) : []
+	return { ok: true, jpeg, warnings }
+}
+
+type Box = { left: number; top: number; width: number; height: number }
+
+/** The face's box in the 413x531 output, inset to skip hair and background. */
+function faceInCrop(face: Face, crop: Crop): Box {
+	const scale = PHOTO_WIDTH / crop.width
+	const inset = 0.15
+	const left = (face.x + face.width * inset - crop.left) * scale
+	const top = (face.y + face.height * inset - crop.top) * scale
+	const width = face.width * (1 - 2 * inset) * scale
+	const height = face.height * (1 - 2 * inset) * scale
+	const x0 = clamp(Math.round(left), 0, PHOTO_WIDTH - 1)
+	const y0 = clamp(Math.round(top), 0, PHOTO_HEIGHT - 1)
+	return {
+		left: x0,
+		top: y0,
+		width: clamp(Math.round(width), 1, PHOTO_WIDTH - x0),
+		height: clamp(Math.round(height), 1, PHOTO_HEIGHT - y0),
+	}
+}
+
+/**
+ * Measured on the face as it will be printed, so a small face blown up to
+ * 413x531 counts as blurry too.
+ */
+async function findWarnings(jpeg: Buffer, face: Box): Promise<PhotoWarning[]> {
+	const grey = await sharp(jpeg).extract(face).greyscale().raw().toBuffer()
+	const sorted = Uint8Array.from(grey).sort()
+	const highlight = sorted[Math.floor(sorted.length * 0.9)]!
+	const blownOut = sorted.length - sorted.findIndex(v => v >= 250)
+
+	const warnings: PhotoWarning[] = []
+	if (highlight < MIN_FACE_HIGHLIGHT) warnings.push('dark')
+	if (
+		sorted[sorted.length - 1]! >= 250 &&
+		blownOut / sorted.length > MAX_BLOWN_OUT
+	) {
+		warnings.push('bright')
+	}
+
+	const stretched = await sharp(jpeg)
+		.extract(face)
+		.greyscale()
+		.normalise()
+		.raw()
+		.toBuffer()
+	if (laplacianVariance(stretched, face.width, face.height) < MIN_SHARPNESS) {
+		warnings.push('blurry')
+	}
+	return warnings
+}
+
+function laplacianVariance(grey: Buffer, width: number, height: number) {
+	let sum = 0
+	let sumSq = 0
+	let n = 0
+	for (let y = 1; y < height - 1; y++) {
+		for (let x = 1; x < width - 1; x++) {
+			const i = y * width + x
+			const value =
+				grey[i - 1]! +
+				grey[i + 1]! +
+				grey[i - width]! +
+				grey[i + width]! -
+				4 * grey[i]!
+			sum += value
+			sumSq += value * value
+			n++
+		}
+	}
+	return n === 0 ? 0 : sumSq / n - (sum / n) ** 2
 }
 
 /** The crop around the face, or the message explaining why there isn't one. */
-async function findCrop(image: RawImage): Promise<Crop | string> {
+async function findCrop(
+	image: RawImage,
+): Promise<{ crop: Crop; face?: Face } | string> {
 	let faces: Face[]
 	try {
 		faces = await detectFaces(image)
@@ -110,7 +209,7 @@ async function findCrop(image: RawImage): Promise<Crop | string> {
 		// Registration must keep working if the model can't load on a host.
 		// The photo still goes to validators, who check it by eye.
 		console.error('Face detection failed, using a centre crop', error)
-		return centreCrop(image)
+		return { crop: centreCrop(image) }
 	}
 
 	const face = faces[0]
@@ -141,7 +240,8 @@ async function findCrop(image: RawImage): Promise<Crop | string> {
 		return PHOTO_MESSAGES.cutOff
 	}
 
-	return faceCrop(image, face) ?? PHOTO_MESSAGES.tooSmall
+	const crop = faceCrop(image, face)
+	return crop ? { crop, face } : PHOTO_MESSAGES.tooSmall
 }
 
 function faceCrop(image: RawImage, face: Face): Crop | null {

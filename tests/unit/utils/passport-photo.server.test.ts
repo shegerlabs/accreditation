@@ -8,6 +8,7 @@ import { PHOTO_PROBLEM_MESSAGES } from '~/utils/passport-photo'
 import {
 	normalizePassportPhoto,
 	PHOTO_MESSAGES,
+	type PhotoWarning,
 } from '~/utils/passport-photo.server'
 
 const fixture = (name: string) =>
@@ -43,26 +44,35 @@ async function facesIn(jpeg: Buffer) {
 	})
 }
 
+async function warningsFor(input: Buffer): Promise<PhotoWarning[]> {
+	const result = await normalizePassportPhoto(input)
+	if (!result.ok) throw new Error(`Expected success, got: ${result.message}`)
+	return result.warnings
+}
+
 async function refusal(input: Buffer) {
 	const result = await normalizePassportPhoto(input)
 	return result.ok ? 'accepted' : result.message
 }
 
 describe('normalizePassportPhoto', () => {
-	it.each(portraits)('crops %s to a 413x531 JPEG around the face', async name => {
-		const jpeg = await normalized(fixture(name))
+	it.each(portraits)(
+		'crops %s to a 413x531 JPEG around the face',
+		async name => {
+			const jpeg = await normalized(fixture(name))
 
-		const meta = await sharp(jpeg).metadata()
-		expect(meta.format).toBe('jpeg')
-		expect([meta.width, meta.height]).toEqual([413, 531])
+			const meta = await sharp(jpeg).metadata()
+			expect(meta.format).toBe('jpeg')
+			expect([meta.width, meta.height]).toEqual([413, 531])
 
-		const [face] = await facesIn(jpeg)
-		const eyeX = (face!.rightEye.x + face!.leftEye.x) / 2
-		const eyeY = (face!.rightEye.y + face!.leftEye.y) / 2
-		expect(Math.abs(eyeX - 413 / 2)).toBeLessThan(25)
-		expect(eyeY / 531).toBeGreaterThan(0.3)
-		expect(eyeY / 531).toBeLessThan(0.5)
-	})
+			const [face] = await facesIn(jpeg)
+			const eyeX = (face!.rightEye.x + face!.leftEye.x) / 2
+			const eyeY = (face!.rightEye.y + face!.leftEye.y) / 2
+			expect(Math.abs(eyeX - 413 / 2)).toBeLessThan(25)
+			expect(eyeY / 531).toBeGreaterThan(0.3)
+			expect(eyeY / 531).toBeLessThan(0.5)
+		},
+	)
 
 	it('finds the face when it is off to one side of a wide photo', async () => {
 		const input = await sharp(portrait)
@@ -231,6 +241,46 @@ describe('normalizePassportPhoto', () => {
 		expect(await refusal(portrait.subarray(0, portrait.length / 3))).toBe(
 			PHOTO_MESSAGES.unreadable,
 		)
+	})
+
+	describe('warnings', () => {
+		it.each(portraits)('has none for a clear photo (%s)', async name => {
+			expect(await warningsFor(fixture(name))).toEqual([])
+		})
+
+		it.each(portraits)('keeps a slightly soft photo clean (%s)', async name => {
+			const input = await sharp(fixture(name)).blur(0.6).jpeg().toBuffer()
+			expect(await warningsFor(input)).toEqual([])
+		})
+
+		it.each(portraits)('flags a blurry photo (%s)', async name => {
+			const input = await sharp(fixture(name)).blur(2).jpeg().toBuffer()
+			expect(await warningsFor(input)).toEqual(['blurry'])
+		})
+
+		it.each(portraits)(
+			'keeps a moderately dark photo clean (%s)',
+			async name => {
+				const input = await sharp(fixture(name))
+					.linear(0.5, 0)
+					.jpeg()
+					.toBuffer()
+				expect(await warningsFor(input)).toEqual([])
+			},
+		)
+
+		it('flags an underexposed face', async () => {
+			const input = await sharp(fixture('portrait-2.jpg'))
+				.linear(0.3, 0)
+				.jpeg()
+				.toBuffer()
+			expect(await warningsFor(input)).toContain('dark')
+		})
+
+		it.each(portraits)('flags a washed-out face (%s)', async name => {
+			const input = await sharp(fixture(name)).linear(1.3, 60).jpeg().toBuffer()
+			expect(await warningsFor(input)).toContain('bright')
+		})
 	})
 
 	it('falls back to a centre crop when face detection is unavailable', async () => {

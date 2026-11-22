@@ -20,12 +20,17 @@ import {
 	useSearchParams,
 } from '@remix-run/react'
 import { AlertCircle, CheckCircle, Eye } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { AuthenticityTokenInput } from 'remix-utils/csrf/react'
 import { HoneypotInputs } from 'remix-utils/honeypot/react'
 import { z } from 'zod'
 import { DatePickerField } from '~/components/conform/DatePickerField'
 import { CameraFileInputField } from '~/components/conform/CameraFileInputField'
+import {
+	photoCheckPreview,
+	PhotoCheckStatus,
+	usePhotoCheck,
+} from '~/components/photo-check'
 import { PHOTO_MAX_UPLOAD_MB } from '~/utils/passport-photo'
 import { FileInputField } from '~/components/conform/FileInputField'
 import { InputField } from '~/components/conform/InputField'
@@ -1237,36 +1242,10 @@ function DocumentUploadField({
 	documentType: string
 }) {
 	const isPhoto = documentType === 'PHOTO'
-	const [previewFile, setPreviewFile] = useState<File | null>(null)
-	const [previewUrl, setPreviewUrl] = useState<string | null>(null)
 	const [showPreview, setShowPreview] = useState(false)
 	const fileInputRef = useRef<HTMLDivElement>(null)
-
-	// Preview the chosen photo. The original file is uploaded and the server
-	// crops it; the preview's object-fit: cover shows the same centre crop.
-	useEffect(() => {
-		if (!isPhoto) return
-		const container = fileInputRef.current
-		if (!container) return
-
-		let objectUrl: string | null = null
-		const handleChange = (e: Event) => {
-			const input = e.target
-			if (!(input instanceof HTMLInputElement) || input.type !== 'file') return
-			const file = input.files?.[0]
-			if (objectUrl) URL.revokeObjectURL(objectUrl)
-			objectUrl =
-				file && file.type.startsWith('image/') ? URL.createObjectURL(file) : null
-			setPreviewFile(objectUrl ? (file ?? null) : null)
-			setPreviewUrl(objectUrl)
-		}
-
-		container.addEventListener('change', handleChange)
-		return () => {
-			container.removeEventListener('change', handleChange)
-			if (objectUrl) URL.revokeObjectURL(objectUrl)
-		}
-	}, [isPhoto])
+	const photoCheck = usePhotoCheck(fileInputRef, isPhoto)
+	const previewUrl = photoCheckPreview(photoCheck)
 
 	// Get tooltip hint based on document type
 	const getDocumentHint = () => {
@@ -1314,7 +1293,7 @@ function DocumentUploadField({
 									/>
 								)}
 							</div>
-							{isPhoto && previewFile && previewUrl && (
+							{isPhoto && previewUrl && (
 								<Button
 									type="button"
 									variant="outline"
@@ -1327,6 +1306,12 @@ function DocumentUploadField({
 							)}
 						</div>
 
+						{isPhoto && (
+							<PhotoCheckStatus
+								state={photoCheck}
+								onPreview={() => setShowPreview(true)}
+							/>
+						)}
 						{documentFields.file.errors && (
 							<FieldError>{documentFields.file.errors}</FieldError>
 						)}
@@ -1347,15 +1332,10 @@ function DocumentUploadField({
 										src={previewUrl}
 										alt="Preview"
 										className="rounded-lg border"
-										style={{
-											width: '100%',
-											maxWidth: '413px',
-											aspectRatio: '413 / 531',
-											objectFit: 'cover',
-										}}
+										style={{ width: '100%', maxWidth: '413px' }}
 									/>
 									<p className="text-sm text-muted-foreground">
-										Preview. Your photo will be cropped to 35×45mm around your face.
+										This is your photo as it will be stored, cropped to 35×45mm.
 									</p>
 								</div>
 							)}

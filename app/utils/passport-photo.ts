@@ -6,6 +6,18 @@ export const PHOTO_HEIGHT = 531
 // they get more room than other documents. Phone photos are often 3-6 MB.
 export const PHOTO_MAX_UPLOAD_MB = 10
 
+export const PHOTO_CHECK_PATH = '/resources/photo-check'
+
+type PhotoCheckPassed = {
+	ok: true
+	/** The 413x531 crop that will be stored, as a data URL. */
+	preview: string
+	warnings: string[]
+}
+
+/** What the photo check endpoint returns when a photo is chosen. */
+export type PhotoCheckResult = PhotoCheckPassed | { ok: false; message: string }
+
 export type PhotoProblem = 'green' | 'blank'
 
 export const PHOTO_PROBLEM_MESSAGES: Record<PhotoProblem, string> = {
