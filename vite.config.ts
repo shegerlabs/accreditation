@@ -7,6 +7,10 @@ import tsconfigPaths from 'vite-tsconfig-paths'
 const MODE = process.env.NODE_ENV
 
 export default defineConfig({
+	server: {
+		// The admin app uses Vite's default HMR port (24678).
+		hmr: { port: 24679 },
+	},
 	build: {
 		cssMinify: MODE === 'production',
 		rollupOptions: {
