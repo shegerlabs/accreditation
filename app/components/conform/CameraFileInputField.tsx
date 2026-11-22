@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Button } from '~/components/ui/button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '~/components/ui/dialog'
 import { Input } from '~/components/ui/input'
-import { encodePassportPhoto, GREEN_CAST_MESSAGE } from '~/utils/passport-photo'
+import { captureVideoFrame, isPhotoProblemMessage } from '~/utils/passport-photo'
 
 export const CameraFileInputField = ({
 	meta,
@@ -75,16 +75,11 @@ export const CameraFileInputField = ({
 
 		let file: File
 		try {
-			file = await encodePassportPhoto(
-				video,
-				video.videoWidth,
-				video.videoHeight,
-				`photo-${Date.now()}.jpg`,
-			)
+			file = await captureVideoFrame(video, `photo-${Date.now()}.jpg`)
 		} catch (error) {
 			alert(
-				error instanceof Error && error.message === GREEN_CAST_MESSAGE
-					? GREEN_CAST_MESSAGE
+				error instanceof Error && isPhotoProblemMessage(error.message)
+					? error.message
 					: 'Failed to capture photo. Please try again.',
 			)
 			return

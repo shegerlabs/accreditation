@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { hasGreenCast } from '~/utils/passport-photo'
+import { hasGreenCast, isBlank } from '~/utils/passport-photo'
 
 const W = 40
 const H = 50
@@ -52,5 +52,37 @@ describe('hasGreenCast', () => {
 	it('passes a dark-skinned face in low light', () => {
 		const data = image(() => [70, 50, 40])
 		expect(hasGreenCast(data, W, H)).toBe(false)
+	})
+})
+
+describe('isBlank', () => {
+	it('flags a black frame with sensor noise', () => {
+		const data = image((x, y) => {
+			const v = (x * 7 + y * 13) % 6
+			return [v, v, v]
+		})
+		expect(isBlank(data, W, H)).toBe(true)
+	})
+
+	it('flags one flat colour', () => {
+		expect(isBlank(image(() => [255, 255, 255]), W, H)).toBe(true)
+		expect(isBlank(image(() => [128, 128, 128]), W, H)).toBe(true)
+	})
+
+	it('passes a normal portrait', () => {
+		const data = image((x, y) =>
+			inFace(x, y) ? [200, 150, 120] : [235, 235, 240],
+		)
+		expect(isBlank(data, W, H)).toBe(false)
+	})
+
+	it('passes a dark-skinned face in low light against a dark wall', () => {
+		const data = image((x, y) => (inFace(x, y) ? [70, 50, 40] : [35, 35, 38]))
+		expect(isBlank(data, W, H)).toBe(false)
+	})
+
+	it('reads 3-channel RGB from sharp', () => {
+		const rgb = new Uint8Array(W * H * 3).fill(0)
+		expect(isBlank(rgb, W, H, 3)).toBe(true)
 	})
 })

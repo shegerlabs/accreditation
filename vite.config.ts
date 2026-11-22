@@ -7,6 +7,15 @@ import tsconfigPaths from 'vite-tsconfig-paths'
 const MODE = process.env.NODE_ENV
 
 export default defineConfig({
+	server: {
+		// The admin app uses Vite's default HMR port (24678).
+		hmr: { port: 24679 },
+	},
+	optimizeDeps: {
+		// Server-only native module. Vite's dep scan follows imports in
+		// *.server.ts files, and esbuild can't bundle the .node binary.
+		exclude: ['onnxruntime-node'],
+	},
 	build: {
 		cssMinify: MODE === 'production',
 		rollupOptions: {

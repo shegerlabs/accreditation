@@ -2,19 +2,44 @@
 export const PHOTO_WIDTH = 413
 export const PHOTO_HEIGHT = 531
 
-export const GREEN_CAST_MESSAGE =
-	'This photo came out with a green tint, which can happen on some phones and browsers. Please take the photo again or choose a different file.'
+// Photos are uploaded as the original file and cropped on the server, so
+// they get more room than other documents. Phone photos are often 3-6 MB.
+export const PHOTO_MAX_UPLOAD_MB = 10
+
+export const PHOTO_CHECK_PATH = '/resources/photo-check'
+
+type PhotoCheckPassed = {
+	ok: true
+	/** The 413x531 crop that will be stored, as a data URL. */
+	preview: string
+	warnings: string[]
+}
+
+/** What the photo check endpoint returns when a photo is chosen. */
+export type PhotoCheckResult = PhotoCheckPassed | { ok: false; message: string }
+
+export type PhotoProblem = 'green' | 'blank'
+
+export const PHOTO_PROBLEM_MESSAGES: Record<PhotoProblem, string> = {
+	green:
+		'This photo came out with a green tint, which can happen on some phones and browsers. Please take the photo again or choose a different file.',
+	blank:
+		'This photo came out black or blank. Please take the photo again or choose a different file.',
+}
 
 /**
  * True when the middle of the image, where the face sits, is mostly saturated
  * green. Some GPU drivers drop the colour channels of a YUV frame while
  * decoding or drawing it, which keeps the brightness but turns the picture
  * green. A face is never green, so a real photo against a green wall passes.
+ *
+ * `channels` is 4 for canvas RGBA data and 3 for sharp's raw RGB output.
  */
 export function hasGreenCast(
-	data: Uint8ClampedArray,
+	data: Uint8Array | Uint8ClampedArray,
 	width: number,
 	height: number,
+	channels = 4,
 ): boolean {
 	const x0 = Math.floor(width * 0.25)
 	const x1 = Math.ceil(width * 0.75)
@@ -25,7 +50,7 @@ export function hasGreenCast(
 	let green = 0
 	for (let y = y0; y < y1; y += 2) {
 		for (let x = x0; x < x1; x += 2) {
-			const i = (y * width + x) * 4
+			const i = (y * width + x) * channels
 			const r = data[i]!
 			const g = data[i + 1]!
 			const b = data[i + 2]!
@@ -37,92 +62,81 @@ export function hasGreenCast(
 }
 
 /**
- * Centre-crops `source` to 35x45mm and encodes it as a JPEG. Throws
- * GREEN_CAST_MESSAGE if the result is green.
- *
- * `willReadFrequently` keeps the canvas on the CPU, away from the
- * GPU paths that produce green images.
+ * True when the image is close to solid black, or one flat colour with
+ * nothing in it. A camera frame grabbed before the sensor delivers anything,
+ * or an image the browser failed to draw, comes out like this.
  */
-export async function encodePassportPhoto(
-	source: CanvasImageSource,
-	sourceWidth: number,
-	sourceHeight: number,
+export function isBlank(
+	data: Uint8Array | Uint8ClampedArray,
+	width: number,
+	height: number,
+	channels = 4,
+): boolean {
+	let n = 0
+	let sum = 0
+	let sumSq = 0
+	for (let y = 0; y < height; y += 2) {
+		for (let x = 0; x < width; x += 2) {
+			const i = (y * width + x) * channels
+			const luma =
+				0.299 * data[i]! + 0.587 * data[i + 1]! + 0.114 * data[i + 2]!
+			n++
+			sum += luma
+			sumSq += luma * luma
+		}
+	}
+	if (n === 0) return true
+	const mean = sum / n
+	const stdev = Math.sqrt(Math.max(0, sumSq / n - mean * mean))
+	return mean < 20 || stdev < 4
+}
+
+export function findPhotoProblem(
+	data: Uint8Array | Uint8ClampedArray,
+	width: number,
+	height: number,
+	channels = 4,
+): PhotoProblem | null {
+	if (isBlank(data, width, height, channels)) return 'blank'
+	if (hasGreenCast(data, width, height, channels)) return 'green'
+	return null
+}
+
+export function isPhotoProblemMessage(message: string) {
+	return Object.values(PHOTO_PROBLEM_MESSAGES).includes(message)
+}
+
+/**
+ * Grabs the current camera frame as a full-size JPEG. Cropping happens on the
+ * server; the frame is only checked here so the user can retake straight away.
+ *
+ * `willReadFrequently` keeps the canvas on the CPU, away from the GPU paths
+ * that produce green images.
+ */
+export async function captureVideoFrame(
+	video: HTMLVideoElement,
 	fileName: string,
 ): Promise<File> {
+	const width = video.videoWidth
+	const height = video.videoHeight
 	const canvas = document.createElement('canvas')
-	canvas.width = PHOTO_WIDTH
-	canvas.height = PHOTO_HEIGHT
+	canvas.width = width
+	canvas.height = height
 	const ctx = canvas.getContext('2d', { willReadFrequently: true })
 	if (!ctx) throw new Error('Could not get canvas context')
+	ctx.drawImage(video, 0, 0, width, height)
 
-	const targetAspect = PHOTO_WIDTH / PHOTO_HEIGHT
-	let sx = 0
-	let sy = 0
-	let sw = sourceWidth
-	let sh = sourceHeight
-	if (sourceWidth / sourceHeight > targetAspect) {
-		sw = sourceHeight * targetAspect
-		sx = (sourceWidth - sw) / 2
-	} else {
-		sh = sourceWidth / targetAspect
-		sy = (sourceHeight - sh) / 2
-	}
-	ctx.drawImage(source, sx, sy, sw, sh, 0, 0, PHOTO_WIDTH, PHOTO_HEIGHT)
-
-	const { data } = ctx.getImageData(0, 0, PHOTO_WIDTH, PHOTO_HEIGHT)
-	if (hasGreenCast(data, PHOTO_WIDTH, PHOTO_HEIGHT)) {
-		throw new Error(GREEN_CAST_MESSAGE)
-	}
+	const { data } = ctx.getImageData(0, 0, width, height)
+	const problem = findPhotoProblem(data, width, height)
+	if (problem) throw new Error(PHOTO_PROBLEM_MESSAGES[problem])
 
 	const blob = await new Promise<Blob | null>(resolve =>
-		canvas.toBlob(resolve, 'image/jpeg', 0.9),
+		canvas.toBlob(resolve, 'image/jpeg', 0.92),
 	)
 	if (!blob) throw new Error('Failed to create blob from canvas')
 
-	return new File([blob], fileName.replace(/\.[^/.]+$/, '') + '.jpg', {
+	return new File([blob], fileName, {
 		type: 'image/jpeg',
 		lastModified: Date.now(),
 	})
-}
-
-function loadImage(file: File): Promise<HTMLImageElement> {
-	return new Promise((resolve, reject) => {
-		const reader = new FileReader()
-		reader.onerror = () =>
-			reject(
-				new Error(
-					`Failed to read file: ${reader.error?.message || 'Unknown error'}`,
-				),
-			)
-		reader.onload = () => {
-			const img = new Image()
-			img.onload = () => resolve(img)
-			img.onerror = () =>
-				reject(
-					new Error(
-						`Failed to load image. File type: ${file.type}, Size: ${file.size} bytes`,
-					),
-				)
-			img.src = reader.result as string
-		}
-		reader.readAsDataURL(file)
-	})
-}
-
-export async function cropFileToPassportPhoto(file: File): Promise<File> {
-	if (!file.type.startsWith('image/')) {
-		throw new Error(`Invalid file type: ${file.type}. Expected an image file.`)
-	}
-	if (file.size === 0) throw new Error('File is empty')
-
-	const img = await loadImage(file)
-	if (img.naturalWidth === 0 || img.naturalHeight === 0) {
-		throw new Error('Invalid image dimensions')
-	}
-	return encodePassportPhoto(
-		img,
-		img.naturalWidth,
-		img.naturalHeight,
-		file.name,
-	)
 }
