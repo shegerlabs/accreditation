@@ -88,9 +88,9 @@ export async function action({ request }: ActionFunctionArgs) {
 
 			if (existingUser) {
 				ctx.addIssue({
-					path: ['username'],
+					path: ['email'],
 					code: z.ZodIssueCode.custom,
-					message: 'A user already exists with this username',
+					message: 'An account already exists with this email. Log in instead.',
 				})
 				return
 			}
