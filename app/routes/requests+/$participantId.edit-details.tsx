@@ -33,6 +33,7 @@ import {
 } from '~/utils/quota.server'
 import { registrableTypeWhere } from '~/utils/event-participant-types.server'
 import { redirectWithToast } from '~/utils/toast.server'
+import { isSupportStaffType } from '~/utils/registration-rules'
 
 const EditDetailsSchema = z.object({
 	participantTypeId: z.string().min(1, 'Participant type is required'),
@@ -217,6 +218,9 @@ export async function action({ request, params }: ActionFunctionArgs) {
 		where: { id: participantId },
 		data: {
 			participantTypeId,
+			...(isSupportStaffType(participantType.name) && {
+				jobTitle: participantType.name,
+			}),
 			wishList: meetingTypesValues.length ? meetingTypesValues.join(',') : null,
 			attendClosedSession,
 		},

@@ -12,7 +12,7 @@ import {
 	useLoaderData,
 } from '@remix-run/react'
 import { AlertCircle, Camera, Eye, FileText, Image as ImageIcon } from 'lucide-react'
-import { useRef, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { AuthenticityTokenInput } from 'remix-utils/csrf/react'
 import { HoneypotInputs } from 'remix-utils/honeypot/react'
 import { z } from 'zod'
@@ -41,6 +41,7 @@ import {
 	Card,
 	CardContent,
 } from '~/components/ui/card'
+import { Input } from '~/components/ui/input'
 import { Label } from '~/components/ui/label'
 import { requireUserWithRoles } from '~/utils/auth.server'
 import { validateCSRF } from '~/utils/csrf.server'
@@ -57,6 +58,19 @@ import { uploadFile } from '~/utils/storage.server'
 import { redirectWithToast } from '~/utils/toast.server'
 import { getSetting, SettingKeys } from '~/utils/settings.server'
 import { xssTransform } from '~/utils/validations'
+import {
+	PHONE_PLACEHOLDER,
+	asksForIdNumber,
+	checkIdentityDocument,
+	identityDocumentToStore,
+	isSupportStaffType,
+	telephoneSchema,
+} from '~/utils/registration-rules'
+import {
+	getCountryOptions,
+	getFixedJobTitle,
+	getSouthAfricaId,
+} from '~/utils/registration-rules.server'
 import { getAllowedParticipantTypes, validateQuotaForTypeChange } from '~/utils/quota.server'
 import { NOT_REGISTRABLE_MESSAGE, isRegistrableType } from '~/utils/event-participant-types.server'
 import { sendParticipantEmail } from '~/utils/participant-email.server'
@@ -180,6 +194,8 @@ export const EditParticipantSchema = z
 		identityDocumentType: z.enum(['PASSPORT', 'NATIONAL_ID'], {
 			required_error: 'ID type is required',
 		}),
+		// Required for passports; see editParticipantSchema below.
+		countryOfIssueId: z.string().optional(),
 		passportNumber: z
 			.string({ required_error: 'ID/Passport Number is required' })
 			.regex(/^[a-zA-Z0-9- ]+$/, { message: 'Invalid ID/passport number' })
@@ -191,7 +207,7 @@ export const EditParticipantSchema = z
 		// causing stale date comparisons if the server runs for days/weeks.
 		// .refine() evaluates the date at validation time (each request).
 		// Passport must be valid today or in the future (not expired).
-		// Required only for passports (checked below); a national ID has no expiry.
+		// Required only where a passport number is given; see editParticipantSchema.
 		passportExpiry: z
 			.date()
 			.refine(
@@ -223,6 +239,7 @@ export const EditParticipantSchema = z
 			.transform(value => value.toLowerCase())
 			.transform(xssTransform)
 			.optional(),
+		telephone: telephoneSchema,
 
 		needsVisa: z.boolean().default(false),
 		needsCarPass: z.boolean().default(false),
@@ -232,14 +249,6 @@ export const EditParticipantSchema = z
 		documents: z.array(AttachmentFieldSetSchema),
 	})
 	.superRefine((data, ctx) => {
-		if (data.identityDocumentType === 'PASSPORT' && !data.passportExpiry) {
-			ctx.addIssue({
-				code: z.ZodIssueCode.custom,
-				message: 'Passport Expiry is required',
-				path: ['passportExpiry'],
-			})
-		}
-
 		// Validate all required documents are present
 		const missingTypes = REQUIRED_DOCUMENT_TYPES.filter(
 			type =>
@@ -260,6 +269,16 @@ export const EditParticipantSchema = z
 			})
 		}
 	})
+
+/**
+ * The form's rules plus those for the identity document, which depend on
+ * which country is South Africa.
+ */
+export function editParticipantSchema(southAfricaId: string | null) {
+	return EditParticipantSchema.superRefine((data, ctx) =>
+		checkIdentityDocument(data, ctx, southAfricaId),
+	)
+}
 
 export async function loader({ params, request }: LoaderFunctionArgs) {
 	const user = await requireUserWithRoles(request, ['user', 'focal'])
@@ -300,9 +319,8 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
 	const isFocal = userWithRoles?.roles.some(r => r.name === 'focal') ?? false
 
 	// Load all lookup data
-	const countries = await prisma.country.findMany({
-		orderBy: { name: 'asc' },
-	})
+	const { countries, issuingCountries, southAfricaId } =
+		await getCountryOptions()
 
 	const titles = await prisma.title.findMany({
 		orderBy: { name: 'asc' },
@@ -337,11 +355,13 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
 			identityDocumentType: participant.identityDocumentType,
 			passportNumber: participant.passportNumber,
 			passportExpiry: participant.passportExpiry,
+			countryOfIssueId: participant.countryOfIssueId,
 			organization: participant.organization,
 			jobTitle: participant.jobTitle,
 			countryId: participant.countryId,
 			city: participant.city,
 			email: participant.email,
+			telephone: participant.telephone,
 			needsVisa: participant.needsVisa,
 			needsCarPass: participant.needsCarPass,
 			needsCarFromOrganizer: participant.needsCarFromOrganizer,
@@ -354,6 +374,8 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
 			invitationConstraints: participant.invitation?.invitationConstraints ?? [],
 		},
 		countries,
+		issuingCountries,
+		southAfricaId,
 		titles,
 		isFocal,
 		maxUploadSizeMB,
@@ -370,8 +392,10 @@ export async function action({ request, params }: ActionFunctionArgs) {
 	checkHoneypot(formData)
 	await validateCSRF(formData, request.headers)
 
+	const southAfricaId = await getSouthAfricaId()
+
 	const submission = await parseWithZod(formData, {
-		schema: EditParticipantSchema.superRefine(async (data, ctx) => {
+		schema: editParticipantSchema(southAfricaId).superRefine(async (data, ctx) => {
 			// Verify participant exists and belongs to user
 			const participant = await prisma.participant.findUnique({
 				where: { id: participantId },
@@ -639,15 +663,14 @@ export async function action({ request, params }: ActionFunctionArgs) {
 			familyName: formValues.familyName!,
 			dateOfBirth: formValues.dateOfBirth,
 			nationalityId: formValues.nationalityId,
-			identityDocumentType: formValues.identityDocumentType,
+			...identityDocumentToStore(formValues, southAfricaId),
 			passportNumber: formValues.passportNumber,
-			passportExpiry:
-				formValues.identityDocumentType === 'PASSPORT'
-					? formValues.passportExpiry
-					: null,
 			email: formValues.email ?? null,
+			telephone: formValues.telephone,
 			organization: formValues.organization!,
-			jobTitle: formValues.jobTitle!,
+			jobTitle:
+				(await getFixedJobTitle(formValues.participantTypeId)) ??
+				formValues.jobTitle!,
 			countryId: formValues.countryId,
 			city: formValues.city!,
 			needsVisa: formValues.needsVisa,
@@ -957,6 +980,8 @@ export default function EditParticipantRoute() {
 	const {
 		participant,
 		countries,
+		issuingCountries,
+		southAfricaId,
 		titles,
 		isFocal,
 		allowedParticipantTypes,
@@ -968,12 +993,16 @@ export default function EditParticipantRoute() {
 	// Changing type will reset meeting selections and validate quota
 	void isFocal // isFocal is available if needed for conditional UI
 
+	const schema = useMemo(
+		() => editParticipantSchema(southAfricaId),
+		[southAfricaId],
+	)
 	const [form, fields] = useForm({
 		id: 'edit-participant',
 		constraint: getZodConstraint(EditParticipantSchema),
 		lastResult: actionData?.result,
 		onValidate({ formData }) {
-			return parseWithZod(formData, { schema: EditParticipantSchema })
+			return parseWithZod(formData, { schema })
 		},
 		shouldValidate: 'onInput',
 		shouldRevalidate: 'onInput',
@@ -991,11 +1020,13 @@ export default function EditParticipantRoute() {
 			identityDocumentType: participant.identityDocumentType,
 			passportNumber: participant.passportNumber,
 			passportExpiry: participant.passportExpiry,
+			countryOfIssueId: participant.countryOfIssueId,
 			organization: participant.organization,
 			jobTitle: participant.jobTitle,
 			countryId: participant.countryId,
 			city: participant.city,
 			email: participant.email,
+			telephone: participant.telephone,
 			needsVisa: participant.needsVisa,
 			needsCarPass: participant.needsCarPass,
 			needsCarFromOrganizer: participant.needsCarFromOrganizer,
@@ -1016,7 +1047,18 @@ export default function EditParticipantRoute() {
 	})
 
 	const documents = fields.documents.getFieldList()
-	const isNationalId = fields.identityDocumentType.value === 'NATIONAL_ID'
+	const isPassport = fields.identityDocumentType.value !== 'NATIONAL_ID'
+	const idNumberAsked = asksForIdNumber(
+		fields.identityDocumentType.value,
+		fields.countryOfIssueId.value,
+		southAfricaId,
+	)
+	const selectedTypeName = allowedParticipantTypes.find(
+		pt => pt.id === fields.participantTypeId.value,
+	)?.name
+	const fixedJobTitle = isSupportStaffType(selectedTypeName)
+		? selectedTypeName
+		: null
 
 	return (
 		<div className="space-y-6">
@@ -1157,7 +1199,7 @@ export default function EditParticipantRoute() {
 								)}
 							</Field>
 
-							<div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+							<div className="grid grid-cols-1 md:grid-cols-2 gap-4">
 								<Field>
 									<Label htmlFor={fields.identityDocumentType.id}>ID Type</Label>
 									<SelectField
@@ -1173,9 +1215,28 @@ export default function EditParticipantRoute() {
 									)}
 								</Field>
 
+								{isPassport && (
+									<Field>
+										<Label htmlFor={fields.countryOfIssueId.id}>
+											Country of Issue
+										</Label>
+										<SelectField
+											meta={fields.countryOfIssueId}
+											items={issuingCountries.map(country => ({
+												name: country.name,
+												value: country.id,
+											}))}
+											placeholder="Select"
+										/>
+										{fields.countryOfIssueId.errors && (
+											<FieldError>{fields.countryOfIssueId.errors}</FieldError>
+										)}
+									</Field>
+								)}
+
 								<Field>
 									<Label htmlFor={fields.passportNumber.id}>
-										{isNationalId ? 'ID Number' : 'Passport Number'}
+										{idNumberAsked ? 'ID Number' : 'Passport Number'}
 									</Label>
 									<InputField
 										meta={fields.passportNumber}
@@ -1184,12 +1245,17 @@ export default function EditParticipantRoute() {
 										autoCorrect="off"
 										spellCheck={false}
 									/>
+									{isPassport && idNumberAsked && (
+										<p className="text-xs text-muted-foreground">
+											South African passport holders give their ID number
+										</p>
+									)}
 									{fields.passportNumber.errors && (
 										<FieldError>{fields.passportNumber.errors}</FieldError>
 									)}
 								</Field>
 
-								{!isNationalId && (
+								{!idNumberAsked && (
 									<Field>
 										<Label htmlFor={fields.passportExpiry.id}>Passport Expiry</Label>
 										<DatePickerField meta={fields.passportExpiry} />
@@ -1239,7 +1305,17 @@ export default function EditParticipantRoute() {
 
 								<Field>
 									<Label htmlFor={fields.jobTitle.id}>Job Title</Label>
-									<InputField meta={fields.jobTitle} type="text" />
+									{fixedJobTitle ? (
+										<Input
+											id={fields.jobTitle.id}
+											name={fields.jobTitle.name}
+											value={fixedJobTitle}
+											readOnly
+											className="bg-muted text-muted-foreground"
+										/>
+									) : (
+										<InputField meta={fields.jobTitle} type="text" />
+									)}
 									{fields.jobTitle.errors && (
 										<FieldError>{fields.jobTitle.errors}</FieldError>
 									)}
@@ -1273,6 +1349,21 @@ export default function EditParticipantRoute() {
 									<InputField meta={fields.email} type="email" />
 									{fields.email.errors && (
 										<FieldError>{fields.email.errors}</FieldError>
+									)}
+								</Field>
+
+								<Field>
+									<Label htmlFor={fields.telephone.id}>Phone Number</Label>
+									<InputField
+										meta={fields.telephone}
+										type="tel"
+										placeholder={PHONE_PLACEHOLDER}
+									/>
+									<p className="text-xs text-muted-foreground">
+										Include the country code
+									</p>
+									{fields.telephone.errors && (
+										<FieldError>{fields.telephone.errors}</FieldError>
 									)}
 								</Field>
 							</div>

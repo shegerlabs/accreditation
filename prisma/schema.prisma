@@ -455,10 +455,15 @@ model Country {
   id                       String        @id @default(cuid())
   name                     String
   code                     String
+  // An organisation that issues travel documents (African Union, United
+  // Nations). Offered only as a country of issue, never as a nationality or a
+  // country of residence.
+  issuerOnly               Boolean       @default(false)
   createdAt                DateTime      @default(now())
   updatedAt                DateTime      @updatedAt
   participantNationalities Participant[] @relation("Nationality")
   participantCountries     Participant[] @relation("Country")
+  participantIssuers       Participant[] @relation("CountryOfIssue")
 }
 
 model Title {
@@ -745,6 +750,10 @@ model Participant {
   identityDocumentType  IdentityDocumentType  @default(PASSPORT)
   passportNumber        String
   passportExpiry        DateTime?
+  // Who issued the identity document. Null on registrations made before the
+  // portal asked for it.
+  countryOfIssueId      String?
+  countryOfIssue        Country?              @relation("CountryOfIssue", fields: [countryOfIssueId], references: [id], onDelete: SetNull, onUpdate: Cascade)
   organization          String
   jobTitle              String
   countryId             String

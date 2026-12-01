@@ -52,6 +52,7 @@ import {
 	CardHeader,
 	CardTitle,
 } from '~/components/ui/card'
+import { Input } from '~/components/ui/input'
 import { Label } from '~/components/ui/label'
 import { Progress } from '~/components/ui/progress'
 import { Separator } from '~/components/ui/separator'
@@ -64,6 +65,19 @@ import { checkHoneypot } from '~/utils/honeypot.server'
 import { getDomainUrl, invariantResponse, useIsPending } from '~/utils/misc'
 import { sendParticipantEmail } from '~/utils/participant-email.server'
 import { createRegistrationCode } from '~/utils/registration.server'
+import {
+	PHONE_PLACEHOLDER,
+	SOUTH_AFRICA_CODE,
+	asksForIdNumber,
+	checkIdentityDocument,
+	identityDocumentToStore,
+	isSupportStaffType,
+	telephoneSchema,
+} from '~/utils/registration-rules'
+import {
+	getFixedJobTitle,
+	getSouthAfricaId,
+} from '~/utils/registration-rules.server'
 import { uploadFile } from '~/utils/storage.server'
 import { redirectWithToast } from '~/utils/toast.server'
 import { useOptionalUser, userHasRole } from '~/utils/user'
@@ -87,6 +101,8 @@ interface ParticipantTypeRef {
 interface CountryRef {
 	id: string
 	name: string
+	code: string
+	issuerOnly: boolean
 }
 
 /** Title reference for dropdowns */
@@ -251,6 +267,8 @@ export const ConsolidatedRegistrationSchema = z
 		identityDocumentType: z.enum(['PASSPORT', 'NATIONAL_ID'], {
 			required_error: 'ID type is required',
 		}),
+		// Required for passports; see registrationSchema below.
+		countryOfIssueId: z.string().optional(),
 		passportNumber: z
 			.string({ required_error: 'ID/Passport Number is required' })
 			.regex(/^[a-zA-Z0-9- ]+$/, { message: 'Invalid ID/passport number' })
@@ -262,7 +280,7 @@ export const ConsolidatedRegistrationSchema = z
 		// causing stale date comparisons if the server runs for days/weeks.
 		// .refine() evaluates the date at validation time (each request).
 		// Passport must be valid today or in the future (not expired).
-		// Required only for passports (checked below); a national ID has no expiry.
+		// Required only where a passport number is given; see registrationSchema.
 		passportExpiry: z
 			.date()
 			.refine(
@@ -297,6 +315,7 @@ export const ConsolidatedRegistrationSchema = z
 			.transform(xssTransform)
 			.optional()
 			.or(z.literal('')),
+		telephone: telephoneSchema,
 
 		needsVisa: z.boolean().default(false),
 		needsCarPass: z.boolean().default(false),
@@ -308,14 +327,6 @@ export const ConsolidatedRegistrationSchema = z
 	.superRefine((data, ctx) => {
 		// Note: Role-based validation (invitation required for focal, email required for users)
 		// is handled in the action's async superRefine where we have access to user info
-
-		if (data.identityDocumentType === 'PASSPORT' && !data.passportExpiry) {
-			ctx.addIssue({
-				code: z.ZodIssueCode.custom,
-				message: 'Passport Expiry is required',
-				path: ['passportExpiry'],
-			})
-		}
 
 		// Validate all required documents are present
 		const missingTypes = REQUIRED_DOCUMENT_TYPES.filter(
@@ -337,6 +348,16 @@ export const ConsolidatedRegistrationSchema = z
 			})
 		}
 	})
+
+/**
+ * The form's rules plus those for the identity document, which depend on
+ * which country is South Africa.
+ */
+export function registrationSchema(southAfricaId: string | null) {
+	return ConsolidatedRegistrationSchema.superRefine((data, ctx) =>
+		checkIdentityDocument(data, ctx, southAfricaId),
+	)
+}
 
 export async function loader({ request }: LoaderFunctionArgs) {
 	const user = await requireUserWithRoles(request, ['user', 'focal'])
@@ -596,8 +617,9 @@ export async function loader({ request }: LoaderFunctionArgs) {
 						AND EXISTS (SELECT 1 FROM "Workflow" w WHERE w."participantTypeId" = pt.id AND w."eventId" = ${eventId})
 				), '[]'::json) as "participantTypes",
 
-				-- All countries sorted alphabetically (for nationality/country dropdowns)
-				COALESCE((SELECT json_agg(json_build_object('id', c.id, 'name', c.name) ORDER BY c.name ASC) FROM "Country" c), '[]'::json) as countries,
+				-- All countries sorted alphabetically, with the issuing organisations
+				-- (African Union, United Nations) that only the country of issue offers
+				COALESCE((SELECT json_agg(json_build_object('id', c.id, 'name', c.name, 'code', c.code, 'issuerOnly', c."issuerOnly") ORDER BY c.name ASC) FROM "Country" c), '[]'::json) as countries,
 
 				-- All titles sorted alphabetically (for title dropdown)
 				COALESCE((SELECT json_agg(json_build_object('id', t.id, 'name', t.name) ORDER BY t.name ASC) FROM "Title" t), '[]'::json) as titles
@@ -682,7 +704,13 @@ export async function loader({ request }: LoaderFunctionArgs) {
 	return json({
 		invitations: data.invitations,
 		participantTypes: data.participantTypes,
-		countries: data.countries,
+		countries: data.countries
+			.filter(country => !country.issuerOnly)
+			.map(({ id, name }) => ({ id, name })),
+		issuingCountries: data.countries.map(({ id, name }) => ({ id, name })),
+		southAfricaId:
+			data.countries.find(c => c.code === SOUTH_AFRICA_CODE && !c.issuerOnly)
+				?.id ?? null,
 		titles: data.titles,
 		userEmail: user.email,
 		existingParticipant: existingParticipant?.id ?? null,
@@ -705,8 +733,10 @@ export async function action({ request }: ActionFunctionArgs) {
 	})
 	const isFocal = userWithRoles?.roles.some(r => r.name === 'focal') ?? false
 
+	const southAfricaId = await getSouthAfricaId()
+
 	const submission = await parseWithZod(formData, {
-		schema: ConsolidatedRegistrationSchema.superRefine(async (data, ctx) => {
+		schema: registrationSchema(southAfricaId).superRefine(async (data, ctx) => {
 			// =================================================================
 			// ROLE-BASED VALIDATION
 			// =================================================================
@@ -1140,19 +1170,18 @@ export async function action({ request }: ActionFunctionArgs) {
 			familyName: formValues.familyName!,
 			dateOfBirth: formValues.dateOfBirth,
 			nationalityId: formValues.nationalityId,
-			identityDocumentType: formValues.identityDocumentType,
+			...identityDocumentToStore(formValues, southAfricaId),
 			passportNumber: formValues.passportNumber,
-			passportExpiry:
-				formValues.identityDocumentType === 'PASSPORT'
-					? formValues.passportExpiry
-					: null,
 			// For user role (not focal), use logged-in user's email
 			// For focal role, use provided email or null (null won't trigger unique constraint)
 			email: isFocal ? formValues.email || null : user.email,
 			organization: invitationOrganization ?? formValues.organization!,
-			jobTitle: formValues.jobTitle!,
+			jobTitle:
+				(await getFixedJobTitle(formValues.participantTypeId)) ??
+				formValues.jobTitle!,
 			countryId: formValues.countryId,
 			city: formValues.city!,
+			telephone: formValues.telephone,
 			needsVisa: formValues.needsVisa,
 			needsCarPass: formValues.needsCarPass,
 			needsCarFromOrganizer: formValues.needsCarFromOrganizer,
@@ -1353,6 +1382,8 @@ export default function NewParticipantRoute() {
 		invitations,
 		participantTypes,
 		countries,
+		issuingCountries,
+		southAfricaId,
 		titles,
 		userEmail,
 		existingParticipant,
@@ -1365,12 +1396,16 @@ export default function NewParticipantRoute() {
 	// Focal role: can register multiple participants (not blocked by existingParticipant)
 	const canRegister = !existingParticipant || isFocal
 
+	const schema = useMemo(
+		() => registrationSchema(southAfricaId),
+		[southAfricaId],
+	)
 	const [form, fields] = useForm({
 		id: 'consolidated-registration',
 		constraint: getZodConstraint(ConsolidatedRegistrationSchema),
 		lastResult: actionData?.result,
 		onValidate({ formData }) {
-			return parseWithZod(formData, { schema: ConsolidatedRegistrationSchema })
+			return parseWithZod(formData, { schema })
 		},
 		shouldValidate: 'onInput',
 		shouldRevalidate: 'onInput',
@@ -1774,7 +1809,18 @@ export default function NewParticipantRoute() {
 	}, [fields.invitationId.value, invitations, isFocal])
 
 	const documents = fields.documents.getFieldList()
-	const isNationalId = fields.identityDocumentType.value === 'NATIONAL_ID'
+	const isPassport = fields.identityDocumentType.value !== 'NATIONAL_ID'
+	const idNumberAsked = asksForIdNumber(
+		fields.identityDocumentType.value,
+		fields.countryOfIssueId.value,
+		southAfricaId,
+	)
+	const selectedTypeName = participantTypes.find(
+		pt => pt.id === fields.participantTypeId.value,
+	)?.name
+	const fixedJobTitle = isSupportStaffType(selectedTypeName)
+		? selectedTypeName
+		: null
 
 	// Focal users with no invitations: show blocking message
 	if (isFocal && invitations.length === 0) {
@@ -2116,7 +2162,7 @@ export default function NewParticipantRoute() {
 								)}
 							</Field>
 
-							<div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+							<div className="grid grid-cols-1 gap-4 md:grid-cols-2">
 								<Field>
 									<Label htmlFor={fields.identityDocumentType.id}>
 										ID Type
@@ -2136,9 +2182,28 @@ export default function NewParticipantRoute() {
 									)}
 								</Field>
 
+								{isPassport && (
+									<Field>
+										<Label htmlFor={fields.countryOfIssueId.id}>
+											Country of Issue
+										</Label>
+										<SelectField
+											meta={fields.countryOfIssueId}
+											items={issuingCountries.map(country => ({
+												name: country.name,
+												value: country.id,
+											}))}
+											placeholder="Select"
+										/>
+										{fields.countryOfIssueId.errors && (
+											<FieldError>{fields.countryOfIssueId.errors}</FieldError>
+										)}
+									</Field>
+								)}
+
 								<Field>
 									<Label htmlFor={fields.passportNumber.id}>
-										{isNationalId ? 'ID Number' : 'Passport Number'}
+										{idNumberAsked ? 'ID Number' : 'Passport Number'}
 									</Label>
 									<InputField
 										meta={fields.passportNumber}
@@ -2147,12 +2212,17 @@ export default function NewParticipantRoute() {
 										autoCorrect="off"
 										spellCheck={false}
 									/>
+									{isPassport && idNumberAsked && (
+										<p className="text-xs text-muted-foreground">
+											South African passport holders give their ID number
+										</p>
+									)}
 									{fields.passportNumber.errors && (
 										<FieldError>{fields.passportNumber.errors}</FieldError>
 									)}
 								</Field>
 
-								{!isNationalId && (
+								{!idNumberAsked && (
 									<Field>
 										<Label htmlFor={fields.passportExpiry.id}>
 											Passport Expiry
@@ -2281,7 +2351,17 @@ export default function NewParticipantRoute() {
 
 								<Field>
 									<Label htmlFor={fields.jobTitle.id}>Job Title</Label>
-									<InputField meta={fields.jobTitle} type="text" />
+									{fixedJobTitle ? (
+										<Input
+											id={fields.jobTitle.id}
+											name={fields.jobTitle.name}
+											value={fixedJobTitle}
+											readOnly
+											className="bg-muted text-muted-foreground"
+										/>
+									) : (
+										<InputField meta={fields.jobTitle} type="text" />
+									)}
 									{fields.jobTitle.errors && (
 										<FieldError>{fields.jobTitle.errors}</FieldError>
 									)}
@@ -2331,6 +2411,21 @@ export default function NewParticipantRoute() {
 									// User role: email hidden, uses logged-in user's email
 									<InputField meta={fields.email} type="hidden" />
 								)}
+
+								<Field>
+									<Label htmlFor={fields.telephone.id}>Phone Number</Label>
+									<InputField
+										meta={fields.telephone}
+										type="tel"
+										placeholder={PHONE_PLACEHOLDER}
+									/>
+									<p className="text-xs text-muted-foreground">
+										Include the country code
+									</p>
+									{fields.telephone.errors && (
+										<FieldError>{fields.telephone.errors}</FieldError>
+									)}
+								</Field>
 							</div>
 
 						</CardContent>
