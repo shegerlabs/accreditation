@@ -92,9 +92,9 @@ export const telephoneSchema = z
 		message: `Enter the number with its country code, e.g. ${PHONE_PLACEHOLDER}`,
 	})
 
-// The parliament's own support staff and interpreters each register under
+// The parliament's own support staff, interpreters and translators each register under
 // their own participant type, which is also their job title.
-const FIXED_JOB_TITLE_TYPES = ['support staff', 'interpreter', 'interpreters']
+const FIXED_JOB_TITLE_TYPES = ['support staff', 'interpreter', 'translator']
 
 export function isSupportStaffType(typeName: string | undefined) {
 	return (

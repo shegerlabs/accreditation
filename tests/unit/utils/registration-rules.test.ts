@@ -119,10 +119,11 @@ describe('telephone', () => {
 })
 
 describe('support staff job title', () => {
-	it('recognises both participant types whatever their casing', () => {
+	it('recognises the participant types whatever their casing', () => {
 		expect(isSupportStaffType('Support Staff')).toBe(true)
 		expect(isSupportStaffType('Interpreter')).toBe(true)
-		expect(isSupportStaffType(' interpreters ')).toBe(true)
+		expect(isSupportStaffType(' translator ')).toBe(true)
+		expect(isSupportStaffType('Translator')).toBe(true)
 		expect(isSupportStaffType('Media')).toBe(false)
 		expect(isSupportStaffType(undefined)).toBe(false)
 	})
